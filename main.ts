@@ -230,7 +230,6 @@ function decide(slot: number, touched: Set<string>): Order[] {
   const orders: Order[] = [];
 
   // ---- exits first: freeing a slot matters more than a new entry ----------
-  let sellsThisBatch = 0;
   for (const [mint, holding] of positions) {
     if (orders.length >= maxOrdersPerBatch) break;
     const s = stats.get(mint);
@@ -250,7 +249,12 @@ function decide(slot: number, touched: Set<string>): Order[] {
     // sell is skipped if it would leave a dust remainder not worth its
     // own exit fee; then the full-exit rules below simply take all of it
     // at the same trigger.
-    if (!s.banked && mult >= BANK_MULT && holding.tokenAmount > 2n) {
+    if (
+      !s.banked &&
+      mult >= BANK_MULT &&
+      mult < RUNNER_TARGET_MULT && // a jump straight past the runner target
+      holding.tokenAmount > 2n // sells everything via the exit rules below
+    ) {
       const half = holding.tokenAmount / 2n;
       const id = `o${nextClientId++}`;
       orders.push({
@@ -262,12 +266,15 @@ function decide(slot: number, touched: Set<string>): Order[] {
       });
       pending.set(id, { side: 'sell', mint, amount: 0n, partial: true });
       s.sellSent = true;
-      sellsThisBatch += 1;
       continue;
     }
 
     const stop = s.banked ? RUNNER_STOP_MULT : STOP_MULT;
-    const target = s.banked ? RUNNER_TARGET_MULT : BANK_MULT;
+    // Un-banked with a splittable position: only the runner target takes
+    // everything at once (the bank branch handles BANK_MULT..target).
+    // Dust that cannot split exits fully at BANK_MULT instead.
+    const target =
+      s.banked || holding.tokenAmount > 2n ? RUNNER_TARGET_MULT : BANK_MULT;
     const trailArm = s.banked ? RUNNER_TRAIL_ARM_MULT : TRAIL_ARM_MULT;
     const maxHold = s.banked ? RUNNER_MAX_HOLD_SLOTS : MAX_HOLD_SLOTS;
     // Dead money: still underwater after ~2min with inflow gone. Waiting
@@ -298,15 +305,13 @@ function decide(slot: number, touched: Set<string>): Order[] {
     });
     pending.set(id, { side: 'sell', mint, amount: 0n, partial: false });
     s.sellSent = true;
-    sellsThisBatch += 1;
   }
 
   // ---- entries: breadth-confirmed, depth-checked, never chasing -----------
   const committed = new Set<string>(positions.keys());
   // Free cash = snapshot cash minus every in-flight order's cost if it
   // fills: buy amounts plus one tx fee per pending order. Sells decided
-  // above are already in pending, so their tx fees are charged here too;
-  // sellsThisBatch is only a count for that same reservation.
+  // above are already in pending, so their tx fees are charged here too.
   let free = cashLamports;
   for (const p of pending.values()) {
     free -= txFeeLamports;
